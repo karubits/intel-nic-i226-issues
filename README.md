@@ -26,6 +26,7 @@ Two independent problems are at play, and you likely need **both** fixes:
 - [Reproduction](#reproduction)
 - [Fix 1 — disable ASPM (stops the freezes)](#fix-1--disable-aspm-stops-the-freezes)
 - [Fix 2 — update the NIC firmware](#fix-2--update-the-nic-firmware)
+- [Firmware vs kernel parameters — which fixes what](#firmware-vs-kernel-parameters--which-fixes-what)
 - [What to ask your hardware vendor](#what-to-ask-your-hardware-vendor)
 - [Personal findings — ZimaBlade 2 (IceWhale)](#personal-findings--zimablade-2-icewhale)
 
@@ -162,6 +163,24 @@ selection, `iomem=relaxed`, safe flash order): see **[`firmware/README.md`](firm
 
 ---
 
+## Firmware vs kernel parameters — which fixes what
+
+The firmware update and the kernel parameters fix **different problems**. Updating the NVM does
+**not** make the ASPM parameter unnecessary.
+
+| | Fixes | Does **not** fix | Still needed after NVM 2.32? |
+|---|---|---|---|
+| **NVM update** (2.32 / 1.89) | Bugs inside the NIC's own firmware: the device not coming back after a power-cycle or warm reset, and EEE link-flaps | The ASPM link-power hang, which comes from how the PCIe link is managed (BIOS/OS), not from the NIC firmware | — |
+| **`pcie_aspm=off`** | The ASPM hang: the hard-freezes and the load-related link drops | Firmware bugs (enumeration, EEE flaps) | **Yes.** Keep it, unless the BIOS lets you disable ASPM / L1 Substates instead, or you run a kernel with the upstream `igc` L1.2 fix (~6.18+) *and* have tested without it under sustained load |
+| **`intel_idle.max_cstate=1`** | Not a NIC fix. A precaution against N-series CPU idle-state hangs | Neither of the NIC problems | **Optional.** Removing it saves some idle power, but test under load before relying on that |
+| **`iomem=relaxed`** | Nothing at runtime. It only lets `nvmupdate64e` reach the NIC while flashing | — | **No.** Remove it after flashing, because it weakens `/dev/mem` hardening |
+
+In short: **firmware fixes the NIC, `pcie_aspm=off` fixes the link.** If you only do one, the other
+problem stays. After flashing, keep `pcie_aspm=off`, consider whether you need
+`intel_idle.max_cstate=1`, and drop `iomem=relaxed`.
+
+---
+
 ## What to ask your hardware vendor
 
 The kernel workaround shouldn't be necessary. Reasonable asks for any vendor shipping these NICs:
@@ -172,12 +191,20 @@ The kernel workaround shouldn't be necessary. Reasonable asks for any vendor shi
    existing owners (with the correct image for the board's flash size).
 3. **Document the recommended interim Linux settings** so users don't have to reverse-engineer them.
 
+**…and ultimately, Intel.** Board vendors such as IceWhale are not really the root of the firmware
+gap: **Intel** owns the i225-V/i226-V NVM images and the `nvmupdate` tooling, yet provides **no
+public, sanctioned way for end users or OEMs to update these consumer NICs**. That leaves vendors
+unable (or unwilling) to ship updates and owners relying on community-sourced images. The real ask is
+for Intel to publish current consumer NVM images together with a supported updater (including Linux)
+that OEMs can ship and end users can run.
+
 ---
 
 ## Personal findings — ZimaBlade 2 (IceWhale)
 
 My affected unit and the concrete evidence behind the general write-up above. Reported to IceWhale /
-Zima; the ASPM mitigation has kept it **stable with zero further hard-freezes**.
+Zima; the ASPM mitigation has kept it **stable with zero further hard-freezes**, and I have since also
+updated the NIC NVM to **2.32** myself (see [below](#nvm-update--217--232-on-my-own-unit)).
 
 | | |
 |---|---|
@@ -185,8 +212,9 @@ Zima; the ASPM mitigation has kept it **stable with zero further hard-freezes**.
 | SoC | Intel **N150** (Alder Lake-N / Twin Lake), 4 cores |
 | RAM | 16 GB |
 | NIC | 2× **Intel i226-V**, `8086:125C` **rev 04**, driver `igc` |
-| NIC NVM | **2.17** — ethtool `2017:888d`; eTrack `80000303`; PHY FW `4C07_888D`; EFI OROM `0.1.4`; PBA `G23456-000`; **2 MB** flash |
-| OS | Debian 13 (Trixie), kernel **6.12.90** |
+| NIC NVM (shipped) | **2.17** — ethtool `2017:888d`; eTrack `80000303`; PHY FW `4C07_888D`; EFI OROM `0.1.4`; PBA `G23456-000`; **2 MB** flash |
+| NIC NVM (now) | **2.32** — ethtool `2032:88b6` on both ports (self-flashed 2026-09-19) |
+| OS | Debian 13 (Trixie), kernel **6.12.90** at the time of the freezes; now **6.12.107** |
 | Trigger | sustained inbound network + disk I/O (unit used as a backup / file-server target) |
 
 **Timeline / result:** the box hard-froze every ~1–2 days under backup-ingest load, each time needing
@@ -194,7 +222,51 @@ a physical power-cycle. After adding `pcie_aspm=off intel_idle.max_cstate=1` to 
 line, it has run the *same* workload with **zero freezes and no further power-offs**.
 
 **What I asked IceWhale / Zima:** a BIOS toggle to disable ASPM / L1 Substates (or grant OS ASPM
-control), and a sanctioned i226-V **2.32** NVM + update path for existing ZimaBlade 2 owners.
+control), and a sanctioned i226-V **2.32** NVM + update path for existing ZimaBlade 2 owners — see
+[their response](#icewhales-response).
+
+### NVM update — 2.17 → 2.32 (on my own unit)
+
+> ⚠️ This was done on **my own ZimaBlade 2, at my own risk**. It is not endorsed or supported by
+> IceWhale or Intel, and one good result is not a guarantee for your unit.
+
+- Flashed both i226-V ports from NVM **2.17** to **2.32** using the helper in
+  [`firmware/`](firmware/README.md) (2 MB image, `iomem=relaxed` on the kernel command line).
+- After flashing I did a **full power-off, then power-on** (not a warm reboot), so the controllers
+  reload the new NVM.
+- Verified afterwards — both ports report the new firmware:
+  ```
+  $ ethtool -i enp1s0 | grep firmware      # same for enp2s0
+  firmware-version: 2032:88b6
+  ```
+- **Result:** after roughly **one month** of continuous running on the new firmware (29 days uptime
+  on the post-flash boot at time of writing), I have **not observed any bad effects** — both ports
+  enumerate on boot, links are stable, and the kernel log shows no AER / PCIe bus errors, Tx hangs or
+  adapter resets.
+- **Kernel parameters:** I kept `pcie_aspm=off intel_idle.max_cstate=1` after flashing, so this result
+  is for firmware 2.32 **plus** ASPM disabled. I have **not** tested 2.32 with ASPM re-enabled; the firmware isn't expected to fix the ASPM hang (see
+  [Firmware vs kernel parameters](#firmware-vs-kernel-parameters--which-fixes-what)).
+
+### IceWhale's response
+
+Reply from IceWhale support (27 July 2026), names redacted:
+
+> Hi [me],
+>
+> Thank you for reaching out, and I'm very sorry to hear about the trouble you're experiencing.
+> Unfortunately, we're unable to provide an NVM firmware update for the i226 NIC right now. A kernel
+> update may help with the ASPM errors and improve stability.
+>
+> Your investigation has been incredibly thorough, and I really appreciate you sharing your findings.
+> They help us better understand what's happening. Please do keep us posted if you discover anything
+> new.
+>
+> Best regards,
+> IceWhale Team
+
+In short: **no NVM update is offered**, only a suggestion to try a newer kernel for the ASPM side. As
+noted [above](#what-to-ask-your-hardware-vendor), the firmware gap ultimately sits with Intel, not
+IceWhale or other board vendors.
 
 ### Evidence
 
